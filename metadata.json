@@ -1,0 +1,6 @@
+{
+  "name": "Prep Assistant",
+  "description": "Study Smart. Prepare Better. Score Higher. An AI-powered college exam preparation platform for syllabus analysis, high-weightage topic prediction, probable question papers, marks estimation, and personalised study planning.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
