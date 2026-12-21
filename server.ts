@@ -1,4 +1,4 @@
-import express, { Request, Response, NextFunction } from "express";
+import express, { type Request, type Response, type NextFunction } from "express";
 import dotenv from "dotenv";
 import path from "path";
 import fs from "fs";
@@ -10,7 +10,8 @@ import { GoogleGenAI } from "@google/genai";
 dotenv.config();
 
 const PORT = Number(process.env.PORT) || 3000;
-const MODEL_NAME = "gemini-helium";
+const MODEL_NAME = "gemini-3.5-flash-lite";
+const FALLBACK_MODEL_NAME = "gemini-helium";
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -54,41 +55,128 @@ function requireApiKey(): string | null {
   return null;
 }
 
-function formatGeminiError(err: unknown): { status: number; message: string } {
+function isLikelyJsonSyntaxError(err: unknown): boolean {
+  if (err instanceof SyntaxError) return true;
   const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes("API_KEY_INVALID") || raw.includes("PERMISSION_DENIED") || raw.includes("403")) {
+  return /unexpected token|unexpected end of json|not valid json|json\.parse|expected property name/i.test(raw);
+}
+
+class AppApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "AppApiError";
+    this.status = status;
+  }
+}
+
+function formatGeminiError(err: unknown): { status: number; message: string } {
+  if (err instanceof AppApiError) {
+    return { status: err.status, message: err.message };
+  }
+
+  const raw = err instanceof Error ? err.message : String(err);
+
+  if (isLikelyJsonSyntaxError(err)) {
+    return {
+      status: 502,
+      message: "The AI returned an incomplete or improperly formatted response. Please try running the analysis again.",
+    };
+  }
+  if (/API_KEY_INVALID|PERMISSION_DENIED|\b403\b/i.test(raw)) {
     return {
       status: 403,
       message: "Gemini API key is invalid or unauthorized. Please check Settings > Secrets.",
     };
   }
-  if (raw.includes("RESOURCE_EXHAUSTED") || raw.includes("429")) {
+  if (/RESOURCE_EXHAUSTED|\b429\b|rate limit|quota/i.test(raw)) {
     return {
       status: 429,
       message: "Gemini API rate limit or quota reached. Please wait a moment and try again.",
     };
   }
-  if (raw.includes("NOT_FOUND") || raw.includes("404")) {
+  if (/MAX_TOKENS|token limit|too many tokens|context length|exceeds.*limit|request too large|\b413\b/i.test(raw)) {
+    return {
+      status: 413,
+      message: "Your study materials exceeded the AI processing limit. Try shorter text or fewer question papers at once.",
+    };
+  }
+  if (/timeout|timed out|ETIMEDOUT|DEADLINE_EXCEEDED|AbortError/i.test(raw)) {
+    return {
+      status: 504,
+      message: "The AI request timed out while processing your materials. Please try again or analyze fewer papers at once.",
+    };
+  }
+  if (/ECONNRESET|ENOTFOUND|ECONNREFUSED|fetch failed|network/i.test(raw)) {
+    return {
+      status: 503,
+      message: "Could not reach the AI service due to a network issue. Please try again shortly.",
+    };
+  }
+  if (/NOT_FOUND|\b404\b/i.test(raw)) {
     return {
       status: 502,
       message: "The requested Gemini model is currently unavailable. Please try again later.",
     };
   }
+  if (/corrupt|end of central directory|not a valid zip|unsupported file/i.test(raw)) {
+    return {
+      status: 422,
+      message: "This file appears to be corrupted or unreadable. Please try uploading a valid PDF, DOCX, TXT, or clear image.",
+    };
+  }
   return {
     status: 500,
-    message: raw.length > 0 && raw.length < 280 ? raw : "Failed to complete AI analysis. Please try again.",
+    message: "Failed to complete the AI request. Please verify your materials and try again.",
   };
 }
 
-function parseJsonSafely<T>(rawText: string | undefined): T {
+/**
+ * Verifies the Gemini Interaction completed cleanly and returned valid JSON.
+ * Handles optional Markdown code fences safely, rejects prose/refusal/truncated/empty outputs,
+ * and never forces broken text through JSON.parse.
+ */
+function parseInteractionJson(interaction: { status?: string; output_text?: string }): unknown {
+  const status = (interaction.status || "").toLowerCase();
+  if (status === "failed" || status === "cancelled") {
+    throw new AppApiError(502, "The AI service could not finish analyzing your materials. Please try again.");
+  }
+  if (status === "incomplete" || status === "in_progress") {
+    throw new AppApiError(
+      502,
+      "The AI response was cut off before finishing. Try analyzing with slightly shorter text or fewer papers."
+    );
+  }
+
+  const rawText = interaction.output_text;
   if (!rawText || !rawText.trim()) {
-    throw new Error("Empty response received from the AI model.");
+    throw new AppApiError(
+      502,
+      "The AI returned an empty response. Please check that your syllabus text is clear and try again."
+    );
   }
+
   let cleaned = rawText.trim();
-  if (cleaned.startsWith("```")) {
-    cleaned = cleaned.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+  const fencedMatch = cleaned.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (fencedMatch && fencedMatch[1]) {
+    cleaned = fencedMatch[1].trim();
   }
-  return JSON.parse(cleaned) as T;
+
+  if (!cleaned.startsWith("{") && !cleaned.startsWith("[")) {
+    throw new AppApiError(
+      502,
+      "The AI returned plain text instead of structured exam data. Please retry the analysis."
+    );
+  }
+
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    throw new AppApiError(
+      502,
+      "The AI response was incomplete or improperly formatted. Please try running the analysis again."
+    );
+  }
 }
 
 async function callWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
@@ -99,7 +187,13 @@ async function callWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
-      const retryable = msg.includes("503") || msg.includes("500") || msg.includes("overloaded") || msg.includes("ECONNRESET");
+      const retryable =
+        (msg.includes("503") ||
+          msg.includes("500") ||
+          msg.includes("overloaded") ||
+          msg.includes("ECONNRESET") ||
+          msg.includes("UNAVAILABLE")) &&
+        !/429|too_many_requests|RESOURCE_EXHAUSTED/i.test(msg);
       if (!retryable || attempt === maxRetries) {
         throw err;
       }
@@ -108,6 +202,254 @@ async function callWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T
   }
   throw lastErr;
 }
+
+function isRateLimitError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  return /429|too_many_requests|RESOURCE_EXHAUSTED|rate limit/i.test(raw);
+}
+
+type InteractionInput = Parameters<typeof ai.interactions.create>[0]["input"];
+
+async function runInteractionWithFallback(params: {
+  system_instruction: string;
+  input: InteractionInput;
+  jsonMode?: boolean;
+  thinkingLevel?: "minimal" | "low";
+}) {
+  const execute = (model: string, thinkingLevel: "minimal" | "low") =>
+    callWithRetry(
+      () =>
+        ai.interactions.create({
+          model,
+          system_instruction: params.system_instruction,
+          input: params.input,
+          generation_config: { thinking_level: thinkingLevel },
+          store: false,
+          ...(params.jsonMode
+            ? { response_format: { type: "text" as const, mime_type: "application/json" } }
+            : {}),
+        }),
+      1
+    );
+
+  try {
+    return await execute(MODEL_NAME, "minimal");
+  } catch (err) {
+    if (isRateLimitError(err)) {
+      return await execute(FALLBACK_MODEL_NAME, params.thinkingLevel ?? "low");
+    }
+    throw err;
+  }
+}
+
+async function runValidatedJsonInteraction<T>(params: {
+  system_instruction: string;
+  input: InteractionInput;
+  schema: z.ZodType<T>;
+  incompleteMessage: string;
+}): Promise<T> {
+  const runOnce = async () => {
+    const interaction = await runInteractionWithFallback({
+      system_instruction: params.system_instruction,
+      input: params.input,
+      jsonMode: true,
+      thinkingLevel: "low",
+    });
+    const rawData = parseInteractionJson(interaction);
+    const validated = params.schema.safeParse(rawData);
+    if (!validated.success) {
+      throw new AppApiError(502, params.incompleteMessage);
+    }
+    return validated.data;
+  };
+
+  try {
+    return await runOnce();
+  } catch (err) {
+    // Retry once on malformed/empty model output before surfacing a friendly error
+    if (err instanceof AppApiError && err.status === 502) {
+      return await runOnce();
+    }
+    throw err;
+  }
+}
+
+// Output validation schemas matching src/types.ts
+const PriorityEnum = z.enum(["High", "Medium", "Low"]);
+const AnalysisOutputSchema = z.object({
+  overview: z.string().default(""),
+  papersAnalyzedSummary: z.string().default(""),
+  chapters: z
+    .array(
+      z.object({
+        id: z.string().default(""),
+        unitNumber: z.number().int().positive(),
+        title: z.string().min(1),
+        summary: z.string().default(""),
+        weightagePercent: z.number().min(0),
+        estimatedMarks: z.number().min(0).default(0),
+        priority: PriorityEnum.default("Medium"),
+        frequencyScore: z.number().min(0).default(0),
+        keyTopics: z
+          .array(
+            z.object({
+              id: z.string().default(""),
+              title: z.string().min(1),
+              importance: PriorityEnum.default("Medium"),
+              repeatedCount: z.number().int().min(0).default(0),
+              description: z.string().default(""),
+              sampleQuestion: z.string().default(""),
+            })
+          )
+          .default([]),
+        importantQuestions: z
+          .array(
+            z.object({
+              question: z.string().min(1),
+              marks: z.number().int().positive().default(5),
+              frequencyNote: z.string().default(""),
+            })
+          )
+          .default([]),
+      })
+    )
+    .min(1),
+  repeatedQuestions: z
+    .array(
+      z.object({
+        question: z.string().min(1),
+        topic: z.string().default(""),
+        chapterTitle: z.string().default(""),
+        appearances: z.number().int().min(1).default(1),
+        years: z.array(z.string()).default([]),
+        typicalMarks: z.number().int().positive().default(5),
+        insight: z.string().default(""),
+      })
+    )
+    .default([]),
+  examPattern: z
+    .object({
+      totalMarks: z.number().int().positive(),
+      sections: z
+        .array(
+          z.object({
+            label: z.string(),
+            marksPerQuestion: z.number().int().positive(),
+            count: z.number().int().positive(),
+            description: z.string().default(""),
+          })
+        )
+        .default([]),
+      recurringThemes: z.array(z.string()).default([]),
+    })
+    .optional(),
+});
+
+const PredictedPaperOutputSchema = z.object({
+  title: z.string().default("Predicted Question Paper"),
+  durationLabel: z.string().default("3 Hours"),
+  totalMarks: z.number().int().positive().default(100),
+  generalInstructions: z.array(z.string()).default([]),
+  disclaimer: z
+    .string()
+    .default("These predicted questions are practice suggestions, not guaranteed exam questions."),
+  sections: z
+    .array(
+      z.object({
+        code: z.string(),
+        title: z.string(),
+        marksPerQuestion: z.number().int().positive(),
+        instructions: z.string().default(""),
+        questions: z
+          .array(
+            z.object({
+              id: z.string(),
+              number: z.string(),
+              unitNumber: z.number().int().positive(),
+              chapterTitle: z.string(),
+              marks: z.number().int().positive(),
+              difficulty: z.enum(["Easy", "Medium", "Hard"]).default("Medium"),
+              question: z.string().min(1),
+              rationale: z.string().default(""),
+              answerOutline: z.string().default(""),
+            })
+          )
+          .default([]),
+      })
+    )
+    .min(1),
+});
+
+const StudyPlanOutputSchema = z.object({
+  strategySummary: z.string().default(""),
+  recommendedNextSteps: z
+    .array(
+      z.object({
+        title: z.string(),
+        chapterTitle: z.string(),
+        reason: z.string(),
+        impactLabel: z.enum(["Highest Impact", "High Impact", "Maintenance"]).default("High Impact"),
+      })
+    )
+    .default([]),
+  dailySchedule: z
+    .array(
+      z.object({
+        day: z.string(),
+        focusTheme: z.string(),
+        blocks: z
+          .array(
+            z.object({
+              id: z.string(),
+              durationLabel: z.string(),
+              chapterId: z.string(),
+              chapterTitle: z.string(),
+              topic: z.string(),
+              activity: z.enum(["Learn", "Practice", "Revise", "Mock Test"]).default("Learn"),
+              priority: PriorityEnum.default("Medium"),
+            })
+          )
+          .default([]),
+      })
+    )
+    .min(1),
+  weeklyPlan: z
+    .array(
+      z.object({
+        weekLabel: z.string(),
+        theme: z.string(),
+        focusChapters: z.array(z.string()).default([]),
+        goals: z.array(z.string()).default([]),
+        milestone: z.string().default(""),
+      })
+    )
+    .default([]),
+  revisionRecommendations: z
+    .array(
+      z.object({
+        chapterTitle: z.string(),
+        method: z.string(),
+        cadence: z.string(),
+      })
+    )
+    .default([]),
+});
+
+const PracticeTestOutputSchema = z.object({
+  title: z.string().default("Practice Test"),
+  questions: z
+    .array(
+      z.object({
+        id: z.string(),
+        question: z.string().min(1),
+        difficulty: z.enum(["Easy", "Medium", "Hard"]).default("Medium"),
+        options: z.array(z.string()).min(2),
+        correctIndex: z.number().int().min(0),
+        explanation: z.string().default(""),
+      })
+    )
+    .min(1),
+});
 
 // Health check
 app.get("/api/health", (_req: Request, res: Response) => {
@@ -126,9 +468,27 @@ app.post("/api/extract-document", upload.single("file"), async (req: Request, re
     const ext = path.extname(file.originalname).toLowerCase();
     const mime = file.mimetype;
 
+    // Empty file check
+    if (!file.buffer || file.buffer.length === 0) {
+      res.status(422).json({ error: "This file is empty. Please upload a file containing readable text." });
+      return;
+    }
+
+    // Legacy binary .doc files cannot be parsed reliably by mammoth
+    if (ext === ".doc" && mime === "application/msword") {
+      res.status(415).json({
+        error: "Legacy .doc format is not supported. Please save the file as .docx or PDF and upload it again.",
+      });
+      return;
+    }
+
     // Plain text / Markdown
     if (ext === ".txt" || ext === ".md" || mime === "text/plain" || mime === "text/markdown") {
       const text = file.buffer.toString("utf-8").trim();
+      if (!text) {
+        res.status(422).json({ error: "No readable text found in this text file." });
+        return;
+      }
       res.json({
         fileName: file.originalname,
         mimeType: mime,
@@ -146,7 +506,7 @@ app.post("/api/extract-document", upload.single("file"), async (req: Request, re
       const result = await mammoth.extractRawText({ buffer: file.buffer });
       const text = (result.value || "").trim();
       if (!text) {
-        res.status(422).json({ error: "No readable text found in this DOCX file." });
+        res.status(422).json({ error: "No readable text found in this DOCX file. If it contains scanned images, upload a PDF or photo instead." });
         return;
       }
       res.json({
@@ -176,30 +536,29 @@ app.post("/api/extract-document", upload.single("file"), async (req: Request, re
 
     const base64Data = file.buffer.toString("base64");
 
-    const interaction = await callWithRetry(() =>
-      ai.interactions.create({
-        model: MODEL_NAME,
-        system_instruction:
-          "You are an accurate academic document OCR and transcription engine. Extract ALL text verbatim from the uploaded university syllabus or question paper. Preserve unit/chapter numbers, section headings, question numbering, years, and marks annotations (e.g., [2M], [5M], [10M]). Do not summarize, comment, or invent missing text.",
-        input: [
-          {
-            type: isPdf ? "document" : "image",
-            mime_type: resolvedMime,
-            data: base64Data,
-          },
-          {
-            type: "text",
-            text: "Extract the complete text from this academic document cleanly, preserving structure, unit numbers, and mark values.",
-          },
-        ],
-        generation_config: { thinking_level: "low" },
-        store: false,
-      })
-    );
+    const interaction = await runInteractionWithFallback({
+      system_instruction:
+        "You are an accurate academic document OCR and transcription engine. Extract ALL text verbatim from the uploaded university syllabus or question paper. Preserve unit/chapter numbers, section headings, question numbering, years, and marks annotations (e.g., [2M], [5M], [10M]). Do not summarize, comment, or invent missing text. If the document is completely unreadable, blank, or corrupted, reply with exactly: UNREADABLE_DOCUMENT",
+      input: [
+        {
+          type: isPdf ? "document" : "image",
+          mime_type: resolvedMime,
+          data: base64Data,
+        },
+        {
+          type: "text",
+          text: "Extract the complete text from this academic document cleanly, preserving structure, unit numbers, and mark values.",
+        },
+      ],
+      jsonMode: false,
+      thinkingLevel: "low",
+    });
 
     const extractedText = (interaction.output_text ?? "").trim();
-    if (!extractedText) {
-      res.status(422).json({ error: "Could not extract readable text from this file." });
+    if (!extractedText || extractedText === "UNREADABLE_DOCUMENT") {
+      res.status(422).json({
+        error: "Could not extract readable text from this file. Please upload a clearer scan, PDF, DOCX, or paste the text directly.",
+      });
       return;
     }
 
@@ -250,15 +609,25 @@ app.post("/api/analyze-subject", async (req: Request, res: Response) => {
   const { subjectName, examTotalMarks, syllabusText, papers } = parsed.data;
 
   try {
+    const MAX_SYLLABUS_CHARS = 30000;
+    const MAX_TOTAL_PAPER_CHARS = 70000;
+    const trimmedSyllabus = syllabusText.trim().slice(0, MAX_SYLLABUS_CHARS);
+    const syllabusWasTrimmed = syllabusText.trim().length > MAX_SYLLABUS_CHARS;
+
+    const perPaperBudget =
+      papers.length > 0 ? Math.max(6000, Math.floor(MAX_TOTAL_PAPER_CHARS / papers.length)) : 0;
+    let papersTrimmed = false;
+
     const papersBlock =
       papers.length > 0
         ? papers
-            .map(
-              (p, idx) =>
-                `--- PREVIOUS PAPER ${idx + 1}: ${p.label}${p.year ? ` (${p.year})` : ""} ---\n${p.text.slice(0, 28000)}`
-            )
+            .map((p, idx) => {
+              const cleanText = p.text.trim();
+              if (cleanText.length > perPaperBudget) papersTrimmed = true;
+              return `--- PREVIOUS PAPER ${idx + 1}: ${p.label}${p.year ? ` (${p.year})` : ""} ---\n${cleanText.slice(0, perPaperBudget)}`;
+            })
             .join("\n\n")
-        : "No previous-year papers provided. Base weightage estimates carefully on syllabus breadth, core foundational importance, and standard university examination structure, and explicitly note this in the overview.";
+        : "No previous-year papers provided. Base weightage estimates carefully on syllabus breadth, core foundational importance, and standard university examination structure, and explicitly state in both overview and papersAnalyzedSummary that results are based on the syllabus only (limited information).";
 
     const prompt = `Analyze the following college subject materials carefully.
 
@@ -267,7 +636,7 @@ Total Exam Marks: ${examTotalMarks}
 Number of Previous Papers Provided: ${papers.length}
 
 --- SYLLABUS ---
-${syllabusText.slice(0, 35000)}
+${trimmedSyllabus}
 
 ${papersBlock}
 
@@ -275,128 +644,116 @@ Requirements:
 1. Extract and organize ALL actual units/chapters strictly from the syllabus (do not invent unrelated chapters).
 2. Calculate realistic chapter-wise weightage percentages that sum to exactly 100%, and estimatedMarks proportional to ${examTotalMarks}.
 3. Assign priority ("High", "Medium", or "Low") based on frequency in previous papers and syllabus importance.
-4. For every chapter, list 3-6 specific keyTopics from the syllabus with importance ("High", "Medium", "Low"), repeatedCount (exact count grounded in the provided papers, or 0 if no papers were provided), concise description, and one focused sampleQuestion.
+4. For every chapter, list 3-6 specific keyTopics from the syllabus with importance ("High", "Medium", "Low"), repeatedCount (exact count grounded in the provided papers, or 0 if no papers were provided), concise description (1 sentence), and one focused sampleQuestion.
 5. For every chapter, list 2-4 importantQuestions drawn directly from patterns in the papers and syllabus.
-6. Identify genuinely repeated questions or recurring concepts across the provided papers in repeatedQuestions (empty array only if no papers were uploaded).
-7. Summarize the examPattern (sections, mark distribution, recurringThemes).`;
+6. Identify genuinely repeated questions or recurring concepts across the provided papers in repeatedQuestions (MUST be an empty array [] if no papers were uploaded).
+7. Summarize the examPattern (sections, mark distribution, recurringThemes).
 
-    const interaction = await callWithRetry(() =>
-      ai.interactions.create({
-        model: MODEL_NAME,
-        system_instruction:
-          "You are an expert university exam strategist and curriculum analyst. Analyze ONLY the supplied syllabus and previous-year question papers. Never fabricate paper appearances or fake years. Return strictly valid JSON matching the schema.",
-        input: prompt,
-        generation_config: { thinking_level: "medium" },
-        store: false,
-        response_format: {
-          type: "text",
-          mime_type: "application/json",
-          schema: {
-            type: "object",
-            properties: {
-              overview: { type: "string" },
-              papersAnalyzedSummary: { type: "string" },
-              chapters: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    id: { type: "string" },
-                    unitNumber: { type: "integer" },
-                    title: { type: "string" },
-                    summary: { type: "string" },
-                    weightagePercent: { type: "number" },
-                    estimatedMarks: { type: "number" },
-                    priority: { type: "string", enum: ["High", "Medium", "Low"] },
-                    frequencyScore: { type: "number" },
-                    keyTopics: {
-                      type: "array",
-                      items: {
-                        type: "object",
-                        properties: {
-                          id: { type: "string" },
-                          title: { type: "string" },
-                          importance: { type: "string", enum: ["High", "Medium", "Low"] },
-                          repeatedCount: { type: "integer" },
-                          description: { type: "string" },
-                          sampleQuestion: { type: "string" },
-                        },
-                        required: ["id", "title", "importance", "repeatedCount", "description", "sampleQuestion"],
-                      },
-                    },
-                    importantQuestions: {
-                      type: "array",
-                      items: {
-                        type: "object",
-                        properties: {
-                          question: { type: "string" },
-                          marks: { type: "integer" },
-                          frequencyNote: { type: "string" },
-                        },
-                        required: ["question", "marks", "frequencyNote"],
-                      },
-                    },
-                  },
-                  required: [
-                    "id",
-                    "unitNumber",
-                    "title",
-                    "summary",
-                    "weightagePercent",
-                    "estimatedMarks",
-                    "priority",
-                    "frequencyScore",
-                    "keyTopics",
-                    "importantQuestions",
-                  ],
-                },
-              },
-              repeatedQuestions: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    question: { type: "string" },
-                    topic: { type: "string" },
-                    chapterTitle: { type: "string" },
-                    appearances: { type: "integer" },
-                    years: { type: "array", items: { type: "string" } },
-                    typicalMarks: { type: "integer" },
-                    insight: { type: "string" },
-                  },
-                  required: ["question", "topic", "chapterTitle", "appearances", "years", "typicalMarks", "insight"],
-                },
-              },
-              examPattern: {
-                type: "object",
-                properties: {
-                  totalMarks: { type: "integer" },
-                  sections: {
-                    type: "array",
-                    items: {
-                      type: "object",
-                      properties: {
-                        label: { type: "string" },
-                        marksPerQuestion: { type: "integer" },
-                        count: { type: "integer" },
-                        description: { type: "string" },
-                      },
-                      required: ["label", "marksPerQuestion", "count", "description"],
-                    },
-                  },
-                  recurringThemes: { type: "array", items: { type: "string" } },
-                },
-                required: ["totalMarks", "sections", "recurringThemes"],
-              },
-            },
-            required: ["overview", "papersAnalyzedSummary", "chapters", "repeatedQuestions", "examPattern"],
-          },
-        },
-      })
-    );
+Return ONLY a single valid JSON object matching this exact structure (no markdown fences, no commentary):
+{
+  "overview": "concise 2-3 sentence summary",
+  "papersAnalyzedSummary": "concise note stating how many papers were analyzed",
+  "chapters": [
+    {
+      "id": "unit-1",
+      "unitNumber": 1,
+      "title": "Chapter title from syllabus",
+      "summary": "1-2 sentence summary",
+      "weightagePercent": 25,
+      "estimatedMarks": 25,
+      "priority": "High",
+      "frequencyScore": 0,
+      "keyTopics": [
+        {
+          "id": "u1-t1",
+          "title": "Topic name",
+          "importance": "High",
+          "repeatedCount": 0,
+          "description": "Concise 1-sentence description",
+          "sampleQuestion": "Focused exam-style question"
+        }
+      ],
+      "importantQuestions": [
+        {
+          "question": "Full exam question",
+          "marks": 10,
+          "frequencyNote": "Grounded reason"
+        }
+      ]
+    }
+  ],
+  "repeatedQuestions": [
+    {
+      "question": "Repeated question text",
+      "topic": "Topic name",
+      "chapterTitle": "Chapter title",
+      "appearances": 2,
+      "years": ["2022", "2024"],
+      "typicalMarks": 10,
+      "insight": "Why it recurs"
+    }
+  ],
+  "examPattern": {
+    "totalMarks": ${examTotalMarks},
+    "sections": [
+      { "label": "Section A", "marksPerQuestion": 2, "count": 10, "description": "Short questions" }
+    ],
+    "recurringThemes": ["Theme 1", "Theme 2"]
+  }
+}
+Important: priority and importance MUST be one of "High", "Medium", or "Low". ${papers.length === 0 ? "Set repeatedQuestions to [] and all repeatedCount values to 0." : "Only include genuinely repeated questions in repeatedQuestions."}`;
 
-    const data = parseJsonSafely<Record<string, unknown>>(interaction.output_text);
-    res.json(data);
+    const out = await runValidatedJsonInteraction({
+      system_instruction:
+        "You are an expert university exam strategist and curriculum analyst. Analyze ONLY the supplied syllabus and previous-year question papers. Never fabricate paper appearances or fake years. Keep descriptions concise and crisp. Return ONLY strictly valid JSON.",
+      input: prompt,
+      schema: AnalysisOutputSchema,
+      incompleteMessage: "The AI returned incomplete chapter data. Please try running the analysis again.",
+    });
+    const weightSum = out.chapters.reduce((sum, ch) => sum + Math.max(ch.weightagePercent, 0), 0);
+    const normalizedChapters = out.chapters.map((ch, idx) => {
+      const normalizedWeight =
+        weightSum > 0
+          ? Math.round((Math.max(ch.weightagePercent, 0) / weightSum) * 1000) / 10
+          : Math.round((100 / out.chapters.length) * 10) / 10;
+      const estimatedMarks = Math.round(((normalizedWeight / 100) * examTotalMarks) * 10) / 10;
+      const chapterId = ch.id || `unit-${ch.unitNumber || idx + 1}`;
+      return {
+        ...ch,
+        id: chapterId,
+        weightagePercent: normalizedWeight,
+        estimatedMarks,
+        keyTopics: ch.keyTopics.map((t, tIdx) => ({
+          ...t,
+          id: t.id || `${chapterId}-t${tIdx + 1}`,
+          repeatedCount: papers.length === 0 ? 0 : t.repeatedCount,
+        })),
+      };
+    });
+
+    // Ensure syllabus-only analyses stay strictly honest about limited data
+    const papersSummaryBase =
+      papers.length === 0
+        ? "Analyzed using syllabus only (0 previous-year papers uploaded). Weightage estimates are based on syllabus breadth and standard university exam structure—upload past papers for repeat-question detection."
+        : out.papersAnalyzedSummary ||
+          `Analyzed syllabus along with ${papers.length} previous-year ${papers.length === 1 ? "paper" : "papers"}.`;
+
+    const trimNote =
+      syllabusWasTrimmed || papersTrimmed
+        ? " (Note: Very long uploaded text was trimmed to fit AI analysis limits.)"
+        : "";
+
+    res.json({
+      overview: out.overview || `Structured exam breakdown for ${subjectName}.`,
+      papersAnalyzedSummary: papersSummaryBase + trimNote,
+      chapters: normalizedChapters,
+      repeatedQuestions: papers.length === 0 ? [] : out.repeatedQuestions,
+      examPattern: out.examPattern || {
+        totalMarks: examTotalMarks,
+        sections: [],
+        recurringThemes: [],
+      },
+    });
   } catch (err) {
     const formatted = formatGeminiError(err);
     res.status(formatted.status).json({ error: formatted.message });
@@ -473,77 +830,46 @@ Structure the predicted paper clearly with THREE mark sections:
 - Part B: 5-mark questions (explanations, comparisons, derivations, short numericals) — generate 6-8 questions organized unit-wise.
 - Part C: 10-mark questions (comprehensive analysis, full algorithms/proofs, essay-style or design problems) — generate 4-5 questions organized unit-wise.
 
-Include unitNumber, chapterTitle, difficulty ("Easy", "Medium", "Hard"), rationale (why this question is probable), and concise answerOutline (bulleted key points to score full marks).`;
+Include unitNumber, chapterTitle, difficulty ("Easy", "Medium", "Hard"), rationale (why this question is probable), and concise answerOutline (bulleted key points to score full marks).
 
-    const interaction = await callWithRetry(() =>
-      ai.interactions.create({
-        model: MODEL_NAME,
-        system_instruction:
-          "You are a senior university professor drafting a probable model exam question paper based strictly on syllabus analysis and historical question patterns. Clearly frame outputs as predictions for strategic practice, never guaranteed actual exam questions. Return valid JSON.",
-        input: prompt,
-        generation_config: { thinking_level: "medium" },
-        store: false,
-        response_format: {
-          type: "text",
-          mime_type: "application/json",
-          schema: {
-            type: "object",
-            properties: {
-              title: { type: "string" },
-              durationLabel: { type: "string" },
-              totalMarks: { type: "integer" },
-              generalInstructions: { type: "array", items: { type: "string" } },
-              disclaimer: { type: "string" },
-              sections: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    code: { type: "string" },
-                    title: { type: "string" },
-                    marksPerQuestion: { type: "integer" },
-                    instructions: { type: "string" },
-                    questions: {
-                      type: "array",
-                      items: {
-                        type: "object",
-                        properties: {
-                          id: { type: "string" },
-                          number: { type: "string" },
-                          unitNumber: { type: "integer" },
-                          chapterTitle: { type: "string" },
-                          marks: { type: "integer" },
-                          difficulty: { type: "string", enum: ["Easy", "Medium", "Hard"] },
-                          question: { type: "string" },
-                          rationale: { type: "string" },
-                          answerOutline: { type: "string" },
-                        },
-                        required: [
-                          "id",
-                          "number",
-                          "unitNumber",
-                          "chapterTitle",
-                          "marks",
-                          "difficulty",
-                          "question",
-                          "rationale",
-                          "answerOutline",
-                        ],
-                      },
-                    },
-                  },
-                  required: ["code", "title", "marksPerQuestion", "instructions", "questions"],
-                },
-              },
-            },
-            required: ["title", "durationLabel", "totalMarks", "generalInstructions", "disclaimer", "sections"],
-          },
-        },
-      })
-    );
+Return ONLY a single valid JSON object matching this exact structure (no markdown fences, no commentary):
+{
+  "title": "${subjectName} — Probable Question Paper",
+  "durationLabel": "3 Hours",
+  "totalMarks": ${examTotalMarks},
+  "generalInstructions": ["Instruction 1", "Instruction 2"],
+  "disclaimer": "These predicted questions are AI-generated practice suggestions and are not guaranteed actual exam questions.",
+  "sections": [
+    {
+      "code": "Part A",
+      "title": "Short Answer Questions",
+      "marksPerQuestion": 2,
+      "instructions": "Answer all questions briefly.",
+      "questions": [
+        {
+          "id": "qa-1",
+          "number": "1",
+          "unitNumber": 1,
+          "chapterTitle": "Unit title",
+          "marks": 2,
+          "difficulty": "Easy",
+          "question": "Question text",
+          "rationale": "Why probable",
+          "answerOutline": "Key points"
+        }
+      ]
+    }
+  ]
+}`;
 
-    const data = parseJsonSafely<Record<string, unknown>>(interaction.output_text);
-    res.json(data);
+    const validatedData = await runValidatedJsonInteraction({
+      system_instruction:
+        "You are a senior university professor drafting a probable model exam question paper based strictly on syllabus analysis and historical question patterns. Clearly frame outputs as predictions for strategic practice, never guaranteed actual exam questions. Return ONLY valid JSON.",
+      input: prompt,
+      schema: PredictedPaperOutputSchema,
+      incompleteMessage: "The AI returned an incomplete predicted paper. Please try regenerating.",
+    });
+    res.json(validatedData);
   } catch (err) {
     const formatted = formatGeminiError(err);
     res.status(formatted.status).json({ error: formatted.message });
@@ -601,104 +927,40 @@ Generate:
 2. recommendedNextSteps: 4-5 sharp, actionable next steps ranked by ROI.
 3. dailySchedule: a concrete 7-day daily schedule (Day 1 through Day 7) with 2-3 focused study blocks per day fitting ${hoursPerDay} hours/day.
 4. weeklyPlan: a 3-to-4 week roadmap with clear weekly goals, focus chapters, and milestone checks.
-5. revisionRecommendations: tailored active-recall & revision cadence recommendations for each chapter.`;
+5. revisionRecommendations: tailored active-recall & revision cadence recommendations for each chapter.
 
-    const interaction = await callWithRetry(() =>
-      ai.interactions.create({
-        model: MODEL_NAME,
-        system_instruction:
-          "You are an expert academic coach helping college students maximize exam marks in limited time. Always prioritize weak + high-weightage chapters first. Return strictly valid JSON.",
-        input: prompt,
-        generation_config: { thinking_level: "medium" },
-        store: false,
-        response_format: {
-          type: "text",
-          mime_type: "application/json",
-          schema: {
-            type: "object",
-            properties: {
-              strategySummary: { type: "string" },
-              recommendedNextSteps: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    title: { type: "string" },
-                    chapterTitle: { type: "string" },
-                    reason: { type: "string" },
-                    impactLabel: { type: "string", enum: ["Highest Impact", "High Impact", "Maintenance"] },
-                  },
-                  required: ["title", "chapterTitle", "reason", "impactLabel"],
-                },
-              },
-              dailySchedule: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    day: { type: "string" },
-                    focusTheme: { type: "string" },
-                    blocks: {
-                      type: "array",
-                      items: {
-                        type: "object",
-                        properties: {
-                          id: { type: "string" },
-                          durationLabel: { type: "string" },
-                          chapterId: { type: "string" },
-                          chapterTitle: { type: "string" },
-                          topic: { type: "string" },
-                          activity: { type: "string", enum: ["Learn", "Practice", "Revise", "Mock Test"] },
-                          priority: { type: "string", enum: ["High", "Medium", "Low"] },
-                        },
-                        required: ["id", "durationLabel", "chapterId", "chapterTitle", "topic", "activity", "priority"],
-                      },
-                    },
-                  },
-                  required: ["day", "focusTheme", "blocks"],
-                },
-              },
-              weeklyPlan: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    weekLabel: { type: "string" },
-                    theme: { type: "string" },
-                    focusChapters: { type: "array", items: { type: "string" } },
-                    goals: { type: "array", items: { type: "string" } },
-                    milestone: { type: "string" },
-                  },
-                  required: ["weekLabel", "theme", "focusChapters", "goals", "milestone"],
-                },
-              },
-              revisionRecommendations: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    chapterTitle: { type: "string" },
-                    method: { type: "string" },
-                    cadence: { type: "string" },
-                  },
-                  required: ["chapterTitle", "method", "cadence"],
-                },
-              },
-            },
-            required: [
-              "strategySummary",
-              "recommendedNextSteps",
-              "dailySchedule",
-              "weeklyPlan",
-              "revisionRecommendations",
-            ],
-          },
-        },
-      })
-    );
+Return ONLY a single valid JSON object matching this exact structure (no markdown fences, no commentary):
+{
+  "strategySummary": "2-3 sentence rationale",
+  "recommendedNextSteps": [
+    { "title": "Action title", "chapterTitle": "Unit title", "reason": "Why high ROI", "impactLabel": "Highest Impact" }
+  ],
+  "dailySchedule": [
+    {
+      "day": "Day 1",
+      "focusTheme": "Theme",
+      "blocks": [
+        { "id": "d1-b1", "durationLabel": "60 min", "chapterId": "unit-1", "chapterTitle": "Unit title", "topic": "Topic", "activity": "Learn", "priority": "High" }
+      ]
+    }
+  ],
+  "weeklyPlan": [
+    { "weekLabel": "Week 1", "theme": "Theme", "focusChapters": ["Unit 1"], "goals": ["Goal 1"], "milestone": "Milestone check" }
+  ],
+  "revisionRecommendations": [
+    { "chapterTitle": "Unit title", "method": "Active recall method", "cadence": "Every 3 days" }
+  ]
+}
+Note: impactLabel must be "Highest Impact", "High Impact", or "Maintenance"; activity must be "Learn", "Practice", "Revise", or "Mock Test"; priority must be "High", "Medium", or "Low".`;
 
-    const data = parseJsonSafely<Record<string, unknown>>(interaction.output_text);
-    res.json(data);
+    const validatedData = await runValidatedJsonInteraction({
+      system_instruction:
+        "You are an expert academic coach helping college students maximize exam marks in limited time. Always prioritize weak + high-weightage chapters first. Return ONLY strictly valid JSON.",
+      input: prompt,
+      schema: StudyPlanOutputSchema,
+      incompleteMessage: "The AI returned an incomplete study plan. Please try regenerating.",
+    });
+    res.json(validatedData);
   } catch (err) {
     const formatted = formatGeminiError(err);
     res.status(formatted.status).json({ error: formatted.message });
@@ -736,47 +998,31 @@ Chapter/Scope: ${chapterTitle}
 Key Topics: ${topics.length > 0 ? topics.join(", ") : "Core syllabus topics from this unit"}
 Difficulty: ${difficulty}
 
-Provide 4 distinct, realistic options per question, the zero-based correctIndex (0-3), and a clear, concise academic explanation of why the correct option is right.`;
+Provide 4 distinct, realistic options per question, the zero-based correctIndex (0-3), and a clear, concise academic explanation of why the correct option is right.
 
-    const interaction = await callWithRetry(() =>
-      ai.interactions.create({
-        model: MODEL_NAME,
-        system_instruction:
-          "You are a university professor writing rigorous, unambiguous multiple-choice exam practice questions. Return strictly valid JSON.",
-        input: prompt,
-        generation_config: { thinking_level: "low" },
-        store: false,
-        response_format: {
-          type: "text",
-          mime_type: "application/json",
-          schema: {
-            type: "object",
-            properties: {
-              title: { type: "string" },
-              questions: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    id: { type: "string" },
-                    question: { type: "string" },
-                    difficulty: { type: "string", enum: ["Easy", "Medium", "Hard"] },
-                    options: { type: "array", items: { type: "string" } },
-                    correctIndex: { type: "integer" },
-                    explanation: { type: "string" },
-                  },
-                  required: ["id", "question", "difficulty", "options", "correctIndex", "explanation"],
-                },
-              },
-            },
-            required: ["title", "questions"],
-          },
-        },
-      })
-    );
+Return ONLY a single valid JSON object matching this exact structure (no markdown fences, no commentary):
+{
+  "title": "${chapterTitle} Practice Test",
+  "questions": [
+    {
+      "id": "q1",
+      "question": "Question text",
+      "difficulty": "Medium",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "correctIndex": 0,
+      "explanation": "Concise explanation"
+    }
+  ]
+}`;
 
-    const data = parseJsonSafely<Record<string, unknown>>(interaction.output_text);
-    res.json(data);
+    const validatedData = await runValidatedJsonInteraction({
+      system_instruction:
+        "You are a university professor writing rigorous, unambiguous multiple-choice exam practice questions. Return ONLY strictly valid JSON.",
+      input: prompt,
+      schema: PracticeTestOutputSchema,
+      incompleteMessage: "The AI returned an incomplete practice test. Please try generating again.",
+    });
+    res.json(validatedData);
   } catch (err) {
     const formatted = formatGeminiError(err);
     res.status(formatted.status).json({ error: formatted.message });
@@ -831,15 +1077,12 @@ Rules:
 - Reference the student's weak/high-weightage chapters when helpful.
 - Never use raw HTML. Keep answers concise, scannable, and directly useful for scoring higher.`;
 
-    const interaction = await callWithRetry(() =>
-      ai.interactions.create({
-        model: MODEL_NAME,
-        system_instruction: systemInstruction,
-        input: prompt,
-        generation_config: { thinking_level: "low" },
-        store: false,
-      })
-    );
+    const interaction = await runInteractionWithFallback({
+      system_instruction: systemInstruction,
+      input: prompt,
+      jsonMode: false,
+      thinkingLevel: "low",
+    });
 
     const reply = (interaction.output_text ?? "").trim();
     if (!reply) {
@@ -854,14 +1097,27 @@ Rules:
   }
 });
 
-// Express error handler (multer / body errors)
+// Return JSON 404 for unknown /api/* routes so clients never receive empty/HTML responses
+app.use("/api", (_req: Request, res: Response) => {
+  res.status(404).json({ error: "Requested API endpoint was not found." });
+});
+
+// Express error handler (multer / JSON body / unexpected errors)
 app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
   if (err instanceof multer.MulterError) {
     if (err.code === "LIMIT_FILE_SIZE") {
       res.status(413).json({ error: "File exceeds the 10 MB upload limit." });
       return;
     }
-    res.status(400).json({ error: err.message });
+    res.status(400).json({ error: "Could not process the uploaded file. Please try again." });
+    return;
+  }
+  if (err.name === "SyntaxError" && "status" in err && (err as { status?: number }).status === 400) {
+    res.status(400).json({ error: "Invalid request data sent to the server. Please refresh and try again." });
+    return;
+  }
+  if ("type" in err && (err as { type?: string }).type === "entity.too.large") {
+    res.status(413).json({ error: "The submitted study materials are too large to send at once. Try fewer papers or shorter text." });
     return;
   }
   res.status(400).json({ error: err.message || "Unexpected request error." });

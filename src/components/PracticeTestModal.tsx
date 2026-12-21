@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { AlertCircle, CheckCircle2, Loader2, X, XCircle } from "lucide-react";
 import { ChapterAnalysis, PracticeQuestion, PracticeTestResult } from "../types";
+import { formatNetworkError, readApiJson } from "../utils/api";
 
 interface PracticeTestModalProps {
   subjectName: string;
@@ -43,12 +44,14 @@ export function PracticeTestModal({
           difficulty,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Could not generate practice test.");
+      const data = await readApiJson<{ title?: string; questions?: PracticeQuestion[] }>(
+        res,
+        "Could not generate practice test. Please try again."
+      );
       setTitle(data.title || `${chapter.title} Practice Quiz`);
       setQuestions(Array.isArray(data.questions) ? data.questions : []);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to generate practice test.");
+      setError(formatNetworkError(err, "Failed to generate practice test."));
     } finally {
       setLoading(false);
     }

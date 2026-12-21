@@ -1,6 +1,7 @@
 import { ChangeEvent, useState } from "react";
 import { AlertCircle, CheckCircle2, FileText, Loader2, Plus, Trash2, Upload } from "lucide-react";
 import { UploadedPaper } from "../../types";
+import { formatNetworkError, readApiJson } from "../../utils/api";
 import { StepShell } from "./StepShell";
 
 interface Step3PapersProps {
@@ -40,22 +41,27 @@ export function Step3Papers({
         const formData = new FormData();
         formData.append("file", file);
         const res = await fetch("/api/extract-document", { method: "POST", body: formData });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || `Failed to read ${file.name}.`);
+        const data = await readApiJson<{ extractedText?: string; fileName?: string }>(
+          res,
+          `Failed to read ${file.name}. Please try a valid PDF, DOCX, TXT, or clear image.`
+        );
+        if (!data.extractedText || !data.extractedText.trim()) {
+          throw new Error(`No readable text found in ${file.name}.`);
+        }
         const fileName = data.fileName || file.name;
         const yearMatch = fileName.match(/20\d{2}/);
         added.push({
           id: `paper_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           label: fileName.replace(/\.[^.]+$/, ""),
           year: yearMatch ? yearMatch[0] : "",
-          text: data.extractedText || "",
+          text: data.extractedText,
           sourceFileName: fileName,
         });
       }
       onAddPapers(added);
       setStatusMsg(`Added ${added.length} question ${added.length === 1 ? "paper" : "papers"}.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not read one or more files.");
+      setError(formatNetworkError(err, "Could not read one or more files."));
     } finally {
       setExtracting(false);
     }

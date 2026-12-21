@@ -1,5 +1,6 @@
 import { ChangeEvent, useState } from "react";
 import { AlertCircle, CheckCircle2, FileText, Loader2, Upload } from "lucide-react";
+import { formatNetworkError, readApiJson } from "../../utils/api";
 import { StepShell } from "./StepShell";
 
 interface Step2SyllabusProps {
@@ -41,12 +42,17 @@ export function Step2Syllabus({
         method: "POST",
         body: formData,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Could not read syllabus file.");
-      onChangeSyllabus(data.extractedText || "", data.fileName || file.name);
+      const data = await readApiJson<{ extractedText?: string; fileName?: string }>(
+        res,
+        "Could not read syllabus file. Please try another PDF, DOCX, TXT, or clear image."
+      );
+      if (!data.extractedText || !data.extractedText.trim()) {
+        throw new Error("No readable text was found in this file. Try uploading a clearer file or paste the syllabus text.");
+      }
+      onChangeSyllabus(data.extractedText, data.fileName || file.name);
       setSuccessMsg(`Extracted text from ${data.fileName || file.name}. You can review or edit it below.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to extract text from file.");
+      setError(formatNetworkError(err, "Failed to extract text from file."));
     } finally {
       setExtracting(false);
     }

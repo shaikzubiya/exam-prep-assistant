@@ -9,6 +9,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { PredictedPaper, SubjectWorkspace } from "../../types";
+import { formatNetworkError, readApiJson } from "../../utils/api";
 import { calculateMarksEstimation } from "../../utils/estimation";
 import { StepShell } from "./StepShell";
 
@@ -63,8 +64,10 @@ export function Step6PredictedMarks({
           })),
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Could not generate predicted paper.");
+      const data = await readApiJson<Partial<PredictedPaper>>(
+        res,
+        "Could not generate predicted paper. Please try again."
+      );
 
       onSavePredictedPaper({
         title: data.title || `${subject.name} — Predicted Paper`,
@@ -79,7 +82,7 @@ export function Step6PredictedMarks({
         generatedAt: new Date().toISOString(),
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to generate predicted paper.");
+      setError(formatNetworkError(err, "Failed to generate predicted paper."));
     } finally {
       setGenerating(false);
     }

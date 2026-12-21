@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { AlertCircle, Loader2, MessageSquareText, Send, Trash2 } from "lucide-react";
 import { ChatMessage, SubjectWorkspace } from "../types";
+import { formatNetworkError, readApiJson } from "../utils/api";
 
 interface AssistantPageProps {
   subject: SubjectWorkspace | null;
@@ -69,8 +70,13 @@ export function AssistantPage({ subject, onUpdateChat }: AssistantPageProps) {
           question: trimmed,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Could not get a response.");
+      const data = await readApiJson<{ reply?: string }>(
+        res,
+        "Could not get a response. Please try again."
+      );
+      if (!data.reply || !data.reply.trim()) {
+        throw new Error("The assistant did not return a response. Please try again.");
+      }
 
       onUpdateChat([
         ...nextMessages,
@@ -82,7 +88,7 @@ export function AssistantPage({ subject, onUpdateChat }: AssistantPageProps) {
         },
       ]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to reach AI study assistant.");
+      setError(formatNetworkError(err, "Failed to reach AI study assistant."));
     } finally {
       setSending(false);
     }

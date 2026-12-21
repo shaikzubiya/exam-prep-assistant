@@ -9,8 +9,9 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { AlertCircle, CheckCircle2, Loader2, RefreshCw } from "lucide-react";
+import { AlertCircle, CheckCircle2, Info, Loader2, RefreshCw } from "lucide-react";
 import { AnalysisResult, PriorityLevel, UploadedPaper } from "../../types";
+import { formatNetworkError, readApiJson } from "../../utils/api";
 import { StepShell } from "./StepShell";
 
 interface Step4AnalysisProps {
@@ -46,6 +47,12 @@ export function Step4Analysis({
   const runAnalysis = async () => {
     setError("");
     setAnalyzing(true);
+    if (syllabusText.trim().length < 20) {
+      setError("Please go back to Step 2 and provide your syllabus text (at least 20 characters).");
+      setAnalyzing(false);
+      return;
+    }
+
     try {
       const res = await fetch("/api/analyze-subject", {
         method: "POST",
@@ -57,13 +64,21 @@ export function Step4Analysis({
           papers: papers.map((p) => ({ label: p.label, year: p.year, text: p.text })),
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Analysis failed. Please try again.");
+      const data = await readApiJson<Partial<AnalysisResult>>(
+        res,
+        "Analysis failed. Please verify your syllabus and try again."
+      );
+
+      if (!Array.isArray(data.chapters) || data.chapters.length === 0) {
+        throw new Error(
+          "The AI could not identify clear chapters from your syllabus. Please include unit or topic headings and try again."
+        );
+      }
 
       const parsed: AnalysisResult = {
         overview: data.overview || "",
         papersAnalyzedSummary: data.papersAnalyzedSummary || "",
-        chapters: Array.isArray(data.chapters) ? data.chapters : [],
+        chapters: data.chapters,
         repeatedQuestions: Array.isArray(data.repeatedQuestions) ? data.repeatedQuestions : [],
         examPattern: data.examPattern || {
           totalMarks: examTotalMarks,
@@ -74,7 +89,12 @@ export function Step4Analysis({
       };
       onSaveAnalysis(parsed);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not complete AI analysis.");
+      setError(
+        formatNetworkError(
+          err,
+          "Could not complete AI analysis right now. Please try again in a moment."
+        )
+      );
     } finally {
       setAnalyzing(false);
     }
@@ -167,6 +187,16 @@ export function Step4Analysis({
               Re-analyze
             </button>
           </div>
+
+          {papers.length === 0 && (
+            <div className="flex items-start gap-2.5 p-3.5 bg-[#38BDF8]/10 border border-[#38BDF8]/30 rounded-xl text-xs text-[#BAE6FD] leading-relaxed">
+              <Info className="w-4 h-4 shrink-0 mt-0.5 text-[#38BDF8]" />
+              <span>
+                {analysis.papersAnalyzedSummary ||
+                  "Analyzed using your syllabus only (no previous-year papers uploaded). Weightage estimates are based on limited information—add past papers in Step 3 for repeat-question detection."}
+              </span>
+            </div>
+          )}
 
           <p className="text-sm text-[#B7C0E0] leading-relaxed">{analysis.overview}</p>
 

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { AlertCircle, CheckCircle2, Circle, Loader2, RefreshCw } from "lucide-react";
 import { StudyPlan, SubjectWorkspace } from "../../types";
+import { formatNetworkError, readApiJson } from "../../utils/api";
 import { StepShell } from "./StepShell";
 
 interface Step7StudyPlanProps {
@@ -51,8 +52,10 @@ export function Step7StudyPlan({
           })),
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Could not create study plan.");
+      const data = await readApiJson<Partial<StudyPlan>>(
+        res,
+        "Could not create study plan. Please try again."
+      );
 
       onSaveStudyPlan({
         strategySummary: data.strategySummary || "",
@@ -69,7 +72,7 @@ export function Step7StudyPlan({
         generatedAt: new Date().toISOString(),
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to generate study plan.");
+      setError(formatNetworkError(err, "Failed to generate study plan."));
     } finally {
       setGenerating(false);
     }
